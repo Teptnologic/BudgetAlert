@@ -1483,6 +1483,72 @@ describe("applying an approved batch", () => {
     expect(upd[0].binds).toEqual([48.6, 9]);
   });
 
+  // Each manual change logs a txn_history row in the same transaction as the
+  // change, and ahead of it — the history row reads the value being replaced.
+  describe("history", () => {
+    const history = (writes: any[]) => writes.filter((w) => w.sql.includes("INSERT INTO txn_history"));
+    const loggedBefore = (writes: any[], change: string) => {
+      const h = writes.findIndex((w) => w.sql.includes("INSERT INTO txn_history"));
+      const c = writes.findIndex((w) => w.sql.includes(change));
+      expect(h).toBeGreaterThanOrEqual(0);
+      expect(c).toBeGreaterThan(h);
+      expect(writes[h].batched && writes[c].batched).toBe(true);
+    };
+
+    it("logs a removal before the row is gone", async () => {
+      const { writes } = await apply({ action: "remove_transaction", selector_kind: "last" });
+      const [h] = history(writes);
+      expect(h.sql).toContain("'delete'");
+      expect(h.binds).toEqual([9]);
+      loggedBefore(writes, "DELETE FROM transactions");
+    });
+
+    it("logs an amount correction with the new figure", async () => {
+      const { writes } = await apply({
+        action: "set_transaction_amount",
+        selector_kind: "amount",
+        amount: 200,
+        new_amount: 48.6,
+      });
+      const [h] = history(writes);
+      expect(h.sql).toContain("'set_amount'");
+      expect(h.binds).toEqual([48.6, 9]);
+      loggedBefore(writes, "SET amount = ?");
+    });
+
+    it("logs an unfile as a category change", async () => {
+      const { writes } = await apply({ action: "unfile_transaction", selector_kind: "last" });
+      const [h] = history(writes);
+      expect(h.sql).toContain("'set_category'");
+      expect(h.binds).toEqual([null, 9]);
+      loggedBefore(writes, "SET category_id = ?");
+    });
+
+    it("logs a manual add alongside the insert", async () => {
+      const { writes } = await apply({ action: "add_transaction", amount: 12, merchant: "cafe" });
+      const ins = writes.find((w) => w.sql.includes("INSERT INTO transactions"))!;
+      const [h] = history(writes);
+      expect(h.sql).toContain("'add'");
+      expect(h.binds).toEqual([ins.binds[4]]); // found by the insert's raw_hash
+      expect((ins as any).batched && (h as any).batched).toBe(true);
+    });
+
+    it("logs the charges an envelope deletion moves or destroys", async () => {
+      const kept = await apply({ action: "delete_category", category: "gift" });
+      expect(history(kept.writes)[0].sql).toContain("'set_category'");
+      loggedBefore(kept.writes, "UPDATE transactions SET category_id = NULL");
+
+      const purged = await apply({ action: "delete_category", category: "gift", purge_transactions: true });
+      expect(history(purged.writes)[0].sql).toContain("'delete'");
+      loggedBefore(purged.writes, "DELETE FROM transactions");
+    });
+
+    it("does not log settings changes", async () => {
+      const { writes } = await apply({ action: "set_budget", amount: 900 });
+      expect(history(writes)).toHaveLength(0);
+    });
+  });
+
   it("does not re-target one row for two steps", async () => {
     const env = fakeEnv({ categories: cats, transactions: filed });
     await applyApproved(

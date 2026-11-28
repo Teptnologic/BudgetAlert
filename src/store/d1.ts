@@ -285,6 +285,20 @@ export async function categoryTotals(
 // with first, so the ordering is right even on a backend without transactions.
 export async function deleteCategory(env: Env, id: number, purge: boolean): Promise<void> {
   await env.DB.batch([
+    // History first: it reads the rows the next statement moves or deletes.
+    env.DB
+      .prepare(
+        purge
+          ? `${HISTORY_INSERT}
+             SELECT t.id, 'delete', t.merchant, t.occurred_at, t.amount, NULL, c.name, NULL
+             FROM transactions t JOIN categories c ON c.id = t.category_id
+             WHERE t.category_id = ?`
+          : `${HISTORY_INSERT}
+             SELECT t.id, 'set_category', t.merchant, t.occurred_at, t.amount, t.amount, c.name, NULL
+             FROM transactions t JOIN categories c ON c.id = t.category_id
+             WHERE t.category_id = ?`,
+      )
+      .bind(id),
     env.DB
       .prepare(
         purge
@@ -446,12 +460,57 @@ export async function findTransaction(
     .first<FullTxnRow>();
 }
 
+/* --------------------------------------------------------------- history */
+
+// Every manual change to a transaction writes one txn_history row, in the same
+// D1 batch as the change itself, so the log and the data cannot disagree: a
+// failed write leaves neither. The row is built with INSERT ... SELECT against
+// the transaction as it stands before the change, which is what lets an update
+// or delete record the value it replaced.
+const HISTORY_INSERT = `INSERT INTO txn_history
+  (txn_id, action, merchant, occurred_at, old_amount, new_amount, old_category, new_category)`;
+
+// Category name for an id, NULL for the main budget.
+const catName = (col: string) => `(SELECT name FROM categories WHERE id = ${col})`;
+
+export interface TxnHistoryRow {
+  id: number;
+  txn_id: number;
+  action: "add" | "set_amount" | "set_category" | "delete";
+  merchant: string | null;
+  occurred_at: string | null;
+  old_amount: number | null;
+  new_amount: number | null;
+  old_category: string | null;
+  new_category: string | null;
+  changed_at: string;
+}
+
+// Newest first. With a txnId, only that charge's changes.
+export async function listTxnHistory(
+  env: Env,
+  limit = 20,
+  txnId?: number,
+): Promise<TxnHistoryRow[]> {
+  const cols = `SELECT * FROM txn_history`;
+  const order = `ORDER BY changed_at DESC, id DESC LIMIT ?`;
+  const stmt =
+    txnId === undefined
+      ? env.DB.prepare(`${cols} ${order}`).bind(limit)
+      : env.DB.prepare(`${cols} WHERE txn_id = ? ${order}`).bind(txnId, limit);
+  const res = await stmt.all<TxnHistoryRow>();
+  return res.results ?? [];
+}
+
+/* ------------------------------------------------------- manual changes */
+
 // Record a transaction the bank never emailed about — cash, a split bill, a
 // card the alerts aren't wired to.
 //
 // Unlike email capture there is nothing to dedupe against: two $4 coffees on
 // the same day are two real transactions, so the hash is random rather than
-// derived from the contents.
+// derived from the contents. The hash is also how the history row finds the id
+// the insert just assigned, inside the same batch.
 export async function addManualTransaction(
   env: Env,
   amount: number,
@@ -460,33 +519,60 @@ export async function addManualTransaction(
   occurredAt: string,
   categoryId: number | null,
 ): Promise<void> {
-  await env.DB.prepare(
-    `INSERT INTO transactions
-       (amount, merchant, currency, occurred_at, source, raw_hash, category_id)
-     VALUES (?, ?, ?, ?, 'manual', ?, ?)`,
-  )
-    .bind(amount, merchant, currency, occurredAt, `manual:${crypto.randomUUID()}`, categoryId)
-    .run();
+  const hash = `manual:${crypto.randomUUID()}`;
+  await env.DB.batch([
+    env.DB
+      .prepare(
+        `INSERT INTO transactions
+           (amount, merchant, currency, occurred_at, source, raw_hash, category_id)
+         VALUES (?, ?, ?, ?, 'manual', ?, ?)`,
+      )
+      .bind(amount, merchant, currency, occurredAt, hash, categoryId),
+    env.DB
+      .prepare(
+        `${HISTORY_INSERT}
+         SELECT id, 'add', merchant, occurred_at, NULL, amount, NULL, ${catName("category_id")}
+         FROM transactions WHERE raw_hash = ?`,
+      )
+      .bind(hash),
+  ]);
 }
 
 // Correct a captured amount — bank alerts often land pre-tip, or get the figure
 // wrong outright. Budget totals are summed live, so every status recomputes on
 // the next read with no cached figure to invalidate.
 export async function setTxnAmount(env: Env, txnId: number, amount: number): Promise<void> {
-  await env.DB.prepare(`UPDATE transactions SET amount = ? WHERE id = ?`)
-    .bind(amount, txnId)
-    .run();
+  await env.DB.batch([
+    env.DB
+      .prepare(
+        `${HISTORY_INSERT}
+         SELECT id, 'set_amount', merchant, occurred_at, amount, ?,
+                ${catName("category_id")}, ${catName("category_id")}
+         FROM transactions WHERE id = ?`,
+      )
+      .bind(amount, txnId),
+    env.DB.prepare(`UPDATE transactions SET amount = ? WHERE id = ?`).bind(amount, txnId),
+  ]);
 }
 
 // Delete a transaction outright. Totals are summed live and nothing else
 // references the row, so it simply goes — no soft-delete flag that every other
-// query would then have to remember to filter on.
+// query would then have to remember to filter on. txn_history keeps what it was.
 //
 // The dedupe hash goes with it, so a bank re-delivering the same alert would
 // capture it again. That is the right reading of "remove this": the user is
 // saying the record is wrong, not asking to suppress that alert forever.
 export async function deleteTransaction(env: Env, txnId: number): Promise<void> {
-  await env.DB.prepare(`DELETE FROM transactions WHERE id = ?`).bind(txnId).run();
+  await env.DB.batch([
+    env.DB
+      .prepare(
+        `${HISTORY_INSERT}
+         SELECT id, 'delete', merchant, occurred_at, amount, NULL, ${catName("category_id")}, NULL
+         FROM transactions WHERE id = ?`,
+      )
+      .bind(txnId),
+    env.DB.prepare(`DELETE FROM transactions WHERE id = ?`).bind(txnId),
+  ]);
 }
 
 export async function setTxnCategory(
@@ -494,9 +580,17 @@ export async function setTxnCategory(
   txnId: number,
   categoryId: number | null,
 ): Promise<void> {
-  await env.DB.prepare(`UPDATE transactions SET category_id = ? WHERE id = ?`)
-    .bind(categoryId, txnId)
-    .run();
+  await env.DB.batch([
+    env.DB
+      .prepare(
+        `${HISTORY_INSERT}
+         SELECT id, 'set_category', merchant, occurred_at, amount, amount,
+                ${catName("category_id")}, ${catName("?")}
+         FROM transactions WHERE id = ?`,
+      )
+      .bind(categoryId, txnId),
+    env.DB.prepare(`UPDATE transactions SET category_id = ? WHERE id = ?`).bind(categoryId, txnId),
+  ]);
 }
 
 /* ----------------------------------------------------------- pending actions */
