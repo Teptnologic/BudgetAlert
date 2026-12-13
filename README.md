@@ -393,6 +393,11 @@ npm run db:init          # applies schema.sql to the remote DB
 > npm run db:migrate          # adds categories, transactions.category_id, pending_actions
 > ```
 > It is *not* idempotent (`ALTER TABLE ADD COLUMN`) — run it exactly once.
+>
+> Databases created before the `txn_history` table also need:
+> ```bash
+> npm run db:migrate:history  # adds txn_history (safe to re-run)
+> ```
 
 ### 3. Create a Telegram bot
 
