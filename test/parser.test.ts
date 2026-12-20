@@ -235,4 +235,98 @@ describe("parseTransaction", () => {
     expect(r?.amount).toBe(89.47);
     expect(r?.merchant).toBe("AMAZON.COM");
   });
+
+  it("parses a Discover Card Transaction Alert with privacy-statement footer", () => {
+    const subject = "Fwd: Transaction Alert";
+    const body = [
+      "---------- Forwarded message ---------",
+      "From: Discover Card <discover@services.discover.com>",
+      "Date: Tue, Sep 29, 2026 at 15:26",
+      "Subject: Transaction Alert",
+      "To: <user@gmail.com>",
+      "",
+      "A transaction above the limit you set has been initiated.",
+      "No action is needed.",
+      "",
+      "Merchant: SANTA CLARA UTILITIES",
+      "Date: September 29, 2026",
+      "Amount: $79.04",
+      "",
+      "This can happen frequently with gas stations or if you see a $1 authorization charge.",
+      "To view our privacy policy online <https://www.discover.com/privacy-statement/credit-cards-privacy-policy.html>, visit Discover.com.",
+    ].join("\n");
+    const r = parseTransaction(subject, body);
+    expect(r).toEqual({
+      amount: 79.04,
+      merchant: "SANTA CLARA UTILITIES",
+      currency: "USD",
+    });
+  });
+
+  it("parses a Discover alert with thousands separator and dotted merchant", () => {
+    const subject = "Transaction Alert";
+    const body = [
+      "A transaction above the limit you set has been initiated.",
+      "Merchant: AMAZON.COM",
+      "Date: October 1, 2026",
+      "Amount: $1,234.56",
+    ].join("\n");
+    expect(parseTransaction(subject, body)).toEqual({
+      amount: 1234.56,
+      merchant: "AMAZON.COM",
+      currency: "USD",
+    });
+  });
+
+  it("ignores a Discover refund or declined subject", () => {
+    const body = [
+      "Discover Card",
+      "Merchant: SANTA CLARA UTILITIES",
+      "Date: September 29, 2026",
+      "Amount: $79.04",
+    ].join("\n");
+    expect(parseTransaction("Transaction Declined", body)).toBeNull();
+    expect(parseTransaction("Refund Processed", body)).toBeNull();
+  });
+
+  it("parses a Discover by Capital One transaction alert", () => {
+    const subject = "Fwd: A new transaction was charged to your account";
+    const body = [
+      "---------- Forwarded message ---------",
+      "From: Discover by Capital One <capitalone@notification.capitalone.com>",
+      "Date: Fri, Oct 23, 2026 at 11:03",
+      "Subject: A new transaction was charged to your account",
+      "To: <user@gmail.com>",
+      "",
+      "A purchase was charged to your account.",
+      "",
+      "About your Discover it Card ending in 0957",
+      "",
+      "As requested, we’re notifying you that on Oct. 23, 2026, at MINT MOBILE, a",
+      "pending authorization or purchase in the amount of $115.49 was placed or",
+      "charged on your Discover it Card.",
+    ].join("\n");
+    expect(parseTransaction(subject, body)).toEqual({
+      amount: 115.49,
+      merchant: "MINT MOBILE",
+      currency: "USD",
+    });
+  });
+
+  it("parses a Capital One alert with a comma in the merchant name and thousands separator", () => {
+    const subject = "A new transaction was charged to your account";
+    const body =
+      "As requested, we're notifying you that on November 3, 2026, at WHOLE FOODS, INC., a purchase in the amount of $1,042.50 was charged on your Venture Card.";
+    expect(parseTransaction(subject, body)).toEqual({
+      amount: 1042.5,
+      merchant: "WHOLE FOODS, INC",
+      currency: "USD",
+    });
+  });
+
+  it("ignores a Capital One alert with a non-spend subject", () => {
+    const body =
+      "As requested, we're notifying you that on Oct. 23, 2026, at MINT MOBILE, a pending authorization or purchase in the amount of $115.49 was placed or charged on your Discover it Card.";
+    expect(parseTransaction("A refund was credited to your account", body)).toBeNull();
+  });
 });
