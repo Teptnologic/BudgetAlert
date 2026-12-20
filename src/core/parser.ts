@@ -143,9 +143,12 @@ const wellsFargoRule: Rule = {
 // "Merchant: <name>" / "Merchant Name: <name>". The value stops at the next
 // "Label:" field, at sentence punctuation, or at the end of the text, and is
 // length-capped so a missing terminator can't swallow the email footer.
+// Keep the label lookahead to a single word (or a known two-word label prefix)
+// so multi-word merchant names like "SANTA CLARA UTILITIES Date:" aren't
+// truncated after the first word.
 function findLabelledMerchant(text: string): string | null {
   const m = text.match(
-    /\bmerchant(?:\s+name)?\s*:\s*([^:]{1,60}?)(?=\s+[A-Za-z][A-Za-z ]{0,24}:|[,;!]|\.\s|\.?$)/i,
+    /\bmerchant(?:\s+name)?\s*:\s*([^:]{1,60}?)(?=\s+(?:(?:Transaction|Purchase|Post|Card|Account|Reference|Auth(?:orization)?)\s+)?[A-Za-z]{2,15}\s*:|[,;!]|\.\s|\.?$)/i,
   );
   if (!m) return null;
   const merchant = m[1].trim().replace(/\s+/g, " ").replace(/\.+$/, "");
@@ -186,9 +189,71 @@ const amexLargePurchaseRule: Rule = {
   },
 };
 
+// Discover Card "Transaction Alert" emails list labelled fields in the body:
+//   "Merchant: SANTA CLARA UTILITIES"
+//   "Date: September 29, 2026"
+//   "Amount: $79.04"
+// Like Wells Fargo, NON_SPEND is only checked against the subject because the
+// Discover footer links to a "privacy-statement" URL, which would otherwise
+// trigger the "statement" veto in genericRule. Matching the labelled "Amount:"
+// field also avoids picking up the "$1 authorization charge" example later in
+// the disclaimer text.
+const discoverRule: Rule = {
+  name: "discover",
+  extract(subject, combined) {
+    if (NON_SPEND.test(subject)) return null;
+    if (!/transaction alert/i.test(subject) && !/\bdiscover\b/i.test(combined)) return null;
+    const m = combined.match(
+      /\bamount\s*:\s*(USD|GBP|EUR|\$|£|€)\s?([0-9](?:[0-9,]*)(?:\.[0-9]{1,2})?)/i,
+    );
+    if (!m) return null;
+    const amount = toNumber(m[2]);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    const merchant = findLabelledMerchant(combined);
+    if (!merchant && !/transaction alert/i.test(subject)) return null;
+    return {
+      amount,
+      merchant,
+      currency: normalizeCurrency(m[1]),
+    };
+  },
+};
+
+// Capital One & Discover-by-Capital-One alerts put the details in a single
+// sentence in the body:
+//   "on Oct. 23, 2026, at MINT MOBILE, a pending authorization or purchase in
+//    the amount of $115.49 was placed or charged on your Discover it Card."
+// The generic rule grabs "your account" from the subject ("A new transaction
+// was charged to your account") as the merchant; this rule extracts the
+// merchant and amount directly from the body sentence.
+const capitalOneRule: Rule = {
+  name: "capital-one",
+  extract(subject, combined) {
+    if (NON_SPEND.test(subject)) return null;
+    const m = combined.match(
+      /\bon\s+[A-Za-z0-9.,/\- ]{4,30}?,\s+at\s+(.{1,80}?),\s+a\s+(?:pending\s+authorization\s+or\s+)?(?:purchase|charge|transaction)\s+in\s+the\s+amount\s+of\s+(USD|GBP|EUR|\$|£|€)\s?([0-9](?:[0-9,]*)(?:\.[0-9]{1,2})?)/i,
+    );
+    if (!m) return null;
+    const amount = toNumber(m[3]);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    const merchant = m[1].trim().replace(/\s+/g, " ").replace(/\.+$/, "");
+    return {
+      amount,
+      merchant: merchant.length ? merchant : null,
+      currency: normalizeCurrency(m[2]),
+    };
+  },
+};
+
 // Bank-specific rules run first; add entries here for banks whose wording the
 // generic rule mis-parses. Each returns a ParsedTxn or null.
-const BANK_RULES: Rule[] = [chaseRule, wellsFargoRule, amexLargePurchaseRule];
+const BANK_RULES: Rule[] = [
+  chaseRule,
+  wellsFargoRule,
+  amexLargePurchaseRule,
+  discoverRule,
+  capitalOneRule,
+];
 
 const collapse = (s: string): string => (s ?? "").replace(/\s+/g, " ").trim();
 
